@@ -39,6 +39,7 @@ go build -o wb1c.exe 1c_bruter.go
 | `-o FILE` | ✓ | ✓ | Save results to file (written immediately as hits are found) |
 | `-V VER` | `--version` | ✓ | Manual 1C version (e.g. `8.3.24.1691`) when auto-detection fails |
 | `-locale LOC` | `--locale` | ✓ | Publication language (`ru_RU`, `en_US`, ...); auto-detected |
+| `-proto P` | — | ✓ | Login protocol: `auto` (default), `legacy` (cred=base64 in query, ~8.2–8.3.12), `token` (AES token in JSON, 8.3.13+) |
 | `-probe` | — | ✓ | Diagnostics only: show version, locale, server responses, endpoints |
 | `-proxy URL` | — | ✓ | Proxy: `http://host:port` or `socks5://host:port` |
 | `-timeout N` | — | ✓ | HTTP request timeout in seconds (default: 30) |
@@ -110,6 +111,24 @@ Run `wb1c -probe <URL>` to see status codes, redirects, which page gave the
 version and the candidate login/users URLs. If the version is genuinely not
 exposed anywhere, set it manually: `wb1c -V 8.3.25.1367 ...` (and optionally
 `-locale ru_RU`).
+
+## Login protocols: `legacy` vs `token`
+
+1C changed the `cred` format in the web login between 8.3.12 and 8.3.13:
+
+| Protocol | Versions | Request |
+|----------|----------|---------|
+| `legacy` | ~8.2–8.3.12 (e.g. 8.3.10.2299) | `POST <login>?version=X&cred=<base64("user:password")>&vl=<locale>` with an empty body |
+| `token` | 8.3.13+ (e.g. 8.3.27.2130) | `POST <login>?version=X` with JSON body `{"cred": "<AES token>"}` |
+
+Before the run the tool calibrates both protocols with a random credential on
+the login URL candidate and keeps the one the server actually answers as an
+auth endpoint (HTTP 402/401/403/200 instead of HTTP 400 "Bad request"). If both
+look valid, the version is used as a tie-breaker (older than 8.3.13 → `legacy`).
+Force it with `-proto legacy` or `-proto token`; the chosen protocol is shown
+in the run header as `[...]`. With `-v` each failed attempt now also shows the
+HTTP status and the server's `descr` text (e.g. `HTTP 402, Неверно указан
+пользователь или пароль`), which makes "0 успешных" easy to diagnose.
 
 ## Usage Examples
 

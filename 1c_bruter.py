@@ -237,22 +237,44 @@ def get_version(url: str) -> str:
         logging.error("Не удалось определить версию из ответа сервера (нет шаблонов var version/sysver/8.x.x.x). Запустите с --version 8.3.xx.xxxx или проверьте URL.")
     return version
 
-def authenticate(url: str, version: str, credentials: str) -> bool:
+def version_tuple(version: str):
+    try:
+        return tuple(int(x) for x in version.split(".")[:3])
+    except Exception:
+        return (99, 0, 0)
+
+
+def is_legacy_protocol(version: str) -> bool:
     """
-    Пытается аутентифицироваться на сервере, используя переданный токен.
-    Перебирает кандидатов URL входа (с локалью и без) и запоминает рабочий.
+    До 8.3.13 веб-клиент шлёт cred=base64("user:password") в query-строке;
+    начиная с 8.3.13 — AES-токен в JSON-теле {"cred": ...}.
+    """
+    return version_tuple(version) < (8, 3, 13)
+
+
+def authenticate(url: str, version: str, credentials, username: str = "", password: str = "") -> bool:
+    """
+    Пытается аутентифицироваться на сервере. Перебирает кандидатов URL входа
+    (с локалью и без) и запоминает рабочий. Для старых версий использует
+    legacy-формат cred=base64("user:password") в query.
     """
     global LOGIN_URL
-    data = {"cred": credentials}
+    legacy = is_legacy_protocol(version)
     cands = ([LOGIN_URL] if LOGIN_URL else []) + [u for u in LOGIN_CANDIDATES if u != LOGIN_URL]
     query = f"version={version}" + (f"&vl={LOCALE}" if LOCALE else "")
+    if legacy:
+        cred = base64.b64encode(f"{username}:{password}".encode()).decode()
+        query += f"&cred={cred}"
+        body = None
+    else:
+        body = {"cred": credentials}
     for u in cands:
         try:
-            response = requests.post(f"{u}?{query}", json=data, timeout=30, verify=False)
+            response = requests.post(f"{u}?{query}", json=body, timeout=30, verify=False)
         except Exception as e:
             logging.error("Ошибка при аутентификации (%s): %s", u, e)
             continue
-        if response.status_code in (404, 405):
+        if response.status_code in (404, 405, 411, 415):
             continue
         LOGIN_URL = u
         return response.status_code == 200
@@ -283,8 +305,10 @@ def check_credentials(username: str, password: str, url: str, version: str) -> b
     """
     Проверяет, действительны ли переданные имя пользователя и пароль.
     """
+    if is_legacy_protocol(version):
+        return authenticate(url, version, None, username, password)
     token = generate_auth_token(password, username)
-    return authenticate(url, version, token)
+    return authenticate(url, version, token, username, password)
 
 def load_users(args, url: str) -> list:
     """
