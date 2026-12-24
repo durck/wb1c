@@ -273,7 +273,7 @@ def fetch_users(url: str) -> list:
         low = response.text.lower()
         if "<html" in low or "<!doctype" in low:
             continue
-        users = [user.strip() for user in response.text.splitlines() if user.strip()]
+        users = [user.strip() for user in response.text.lstrip("\ufeff").splitlines() if user.strip("\ufeff \t\r\n")]
         if users:
             return users
     logging.error("Не удалось получить список пользователей (проверены %s).", ", ".join(USERS_CANDIDATES))

@@ -621,11 +621,19 @@ func discover(given, root, localeIn string) *discovery {
 // ---------- Пользователи ----------
 
 func parseUsers(body string) []string {
+	// 1С отдаёт список с UTF-8 BOM; BOM-байт сам по себе не является пользователем
+	body = strings.ReplaceAll(body, "\ufeff", "")
 	text := strings.ReplaceAll(body, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 	var users []string
 	seen := map[string]bool{}
 	for _, line := range strings.Split(text, "\n") {
+		line = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || !unicode.IsPrint(r) {
+				return -1
+			}
+			return r
+		}, line)
 		line = strings.TrimSpace(line)
 		if line == "" || seen[line] {
 			continue
