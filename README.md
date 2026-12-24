@@ -36,7 +36,15 @@ go build -o wb1c.exe 1c_bruter.go
 | `-l` | ✓ | ✓ | Fetch users list from the server |
 | `-v` | — | ✓ | Verbose: show every attempt including failures |
 | `-t INT` | — | ✓ | Number of concurrent threads (default: 1) |
-| `-o FILE` | ✓ | ✓ | Save results to file |
+| `-o FILE` | ✓ | ✓ | Save results to file (written immediately as hits are found) |
+| `-V VER` | `--version` | ✓ | Manual 1C version (e.g. `8.3.24.1691`) when auto-detection fails |
+| `-locale LOC` | `--locale` | ✓ | Publication language (`ru_RU`, `en_US`, ...); auto-detected |
+| `-probe` | — | ✓ | Diagnostics only: show version, locale, server responses, endpoints |
+| `-proxy URL` | — | ✓ | Proxy: `http://host:port` or `socks5://host:port` |
+| `-timeout N` | — | ✓ | HTTP request timeout in seconds (default: 30) |
+| `-delay MS` | — | ✓ | Delay between attempts per worker, ms |
+| `-retries N` | — | ✓ | Retries on network errors / HTTP 429, 5xx (default: 2) |
+| `-ua STR` | — | ✓ | Custom User-Agent |
 
 ## File encoding (Go only)
 
@@ -68,6 +76,41 @@ The selected mode is printed before the run starts:
 
 This means a 14M-entry wordlist (rockyou) or a 200k-entry AD user dump both work without filling RAM.
 
+## Version auto-detection and 1C universality (Go)
+
+Different 1C releases render the version differently:
+
+| Response fragment | Where it comes from |
+|-------------------|---------------------|
+| `var VERSION = "8.3.24.1548"` | older 8.2/8.3 launcher page |
+| `var version = "8.3.13.1644"` | 8.3.13+ launcher / authform page (lowercase!) |
+| `mod_main.js?sysver=8.3.20.1710` | script URLs on the launcher page |
+| `"version":"8.3.x.x"` / bare `8.x.x.x` | JSON/other pages |
+
+The tool tries the publication root, `/authform.html`, `/mainform.html` and the
+language sections (`ru_RU/`, `en_US/`, plus any locale found in the HTML), and
+matches all of the patterns above. It also:
+
+- **Normalizes the URL**: strips trailing `/`, `/index.html`, `/authform.html`, `mainform.html`, `/e1cib/...`, query and fragment. URLs with or without `https://` and with or without a locale suffix (`.../base/en_US`) work.
+- **Detects the locale** from the page (`vl=`, `href/src`, quoted `"ru_RU"`) and picks the right endpoints: `/<base>/<locale>/e1cib/login` or `/<base>/e1cib/login`, and similarly for `e1cib/users`. 1C's URL scheme is `/<publication>/<lang>/<resource>`, so the bare path often does not exist on newer publications.
+- **Calibrates the login endpoint** before the run: sends one request with a random credential, picks the working login URL among the candidates and remembers the server's "wrong credentials" signature. A login is reported only if the response differs from that baseline (or has no error markers), which catches servers that answer HTTP 200 with an error JSON for bad passwords.
+- **Ends the session on a hit** (`POST .../e1cib/logout`) so the 1C license is not kept occupied.
+- **Warns about** basic-auth/WAF/captcha pages, missing 1C markers on the page, no free licenses (HTTP 400), and a publicly downloadable `default.vrd` (including `Usr=`/`Pwd=` leakage).
+
+### "Не удалось определить версию" — what it means
+
+That message only means: the `/` page of the URL you passed did **not** contain the
+old pattern `var VERSION = "..."`. Typical causes:
+
+1. Newer 1C serves `var version = "..."` (lowercase) or only `?sysver=...` in script URLs — the old regex missed both.
+2. You passed a URL with a trailing slash or with `/en_US` — the old code requested `.../en_US//` or a language directory instead of the publication root.
+3. The publication path is wrong (404/custom page), the root is closed by Basic auth/WAF, or the login page is a custom/SSO (OIDC) page with no 1C markers at all.
+
+Run `wb1c -probe <URL>` to see status codes, redirects, which page gave the
+version and the candidate login/users URLs. If the version is genuinely not
+exposed anywhere, set it manually: `wb1c -V 8.3.25.1367 ...` (and optionally
+`-locale ru_RU`).
+
 ## Usage Examples
 
 ### Recon — get users list
@@ -75,6 +118,12 @@ This means a 14M-entry wordlist (rockyou) or a 200k-entry AD user dump both work
 ```bash
 python 1c_bruter.py -l https://target/InfoBase
 ./wb1c -l https://target/InfoBase
+
+# Diagnostics (Go): what does the server actually return?
+./wb1c -probe https://target/InfoBase
+
+# Manual version / locale when auto-detection cannot find them
+./wb1c -V 8.3.24.1691 -locale ru_RU -u Administrator -p "Password123" https://target/InfoBase
 
 # Save to file
 python 1c_bruter.py -l -o users.txt https://192.168.1.100/accounting
