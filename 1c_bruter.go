@@ -113,12 +113,15 @@ func setupHTTP() error {
 }
 
 type httpResult struct {
-	Status   int
-	Header   http.Header
-	Body     []byte
-	FinalURL string
-	Err      string
+	Status    int
+	Header    http.Header
+	Body      []byte
+	FinalURL  string
+	Truncated bool
+	Err       string
 }
+
+const maxResponseBody = 4 << 20
 
 // doRequest выполняет запрос с ретраями на сетевых ошибках и 429/5xx.
 // Возвращает последний результат; текст ошибки — в поле Err.
@@ -157,17 +160,22 @@ func doRequest(method, rawurl string, body []byte, contentType string, headers m
 			last = httpResult{Err: err.Error()}
 			continue
 		}
-		data, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 		resp.Body.Close()
 		if rerr != nil {
 			last = httpResult{Status: resp.StatusCode, Header: resp.Header, Err: rerr.Error()}
 			continue
 		}
+		truncated := len(data) > maxResponseBody
+		if truncated {
+			data = data[:maxResponseBody]
+		}
 		last = httpResult{
-			Status:   resp.StatusCode,
-			Header:   resp.Header,
-			Body:     data,
-			FinalURL: resp.Request.URL.String(),
+			Status:    resp.StatusCode,
+			Header:    resp.Header,
+			Body:      data,
+			FinalURL:  resp.Request.URL.String(),
+			Truncated: truncated,
 		}
 		if resp.StatusCode == 429 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504 {
 			continue
@@ -620,14 +628,18 @@ func discover(given, root, localeIn string) *discovery {
 
 // ---------- Пользователи ----------
 
-func parseUsers(body string) []string {
+func parseUsers(body string) ([]string, int) {
 	// 1С отдаёт список с UTF-8 BOM; BOM-байт сам по себе не является пользователем
 	body = strings.ReplaceAll(body, "\ufeff", "")
 	text := strings.ReplaceAll(body, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
+	rawLines := 0
 	var users []string
 	seen := map[string]bool{}
 	for _, line := range strings.Split(text, "\n") {
+		if strings.TrimSpace(line) != "" {
+			rawLines++
+		}
 		line = strings.Map(func(r rune) rune {
 			if unicode.IsControl(r) || !unicode.IsPrint(r) {
 				return -1
@@ -641,11 +653,19 @@ func parseUsers(body string) []string {
 		seen[line] = true
 		users = append(users, line)
 	}
-	return users
+	return users, rawLines
+}
+
+type usersResult struct {
+	Users     []string
+	UsedURL   string
+	RawLines  int
+	RawBytes  int
+	Truncated bool
 }
 
 // fetchUsers пробует кандидатов URL списка пользователей и возвращает первый рабочий.
-func fetchUsers(d *discovery) (users []string, usedURL string, err error) {
+func fetchUsers(d *discovery) (usersResult, error) {
 	var errs []string
 	for _, u := range d.UsersCandidates {
 		r := doRequest("GET", u, nil, "", nil)
@@ -662,14 +682,20 @@ func fetchUsers(d *discovery) (users []string, usedURL string, err error) {
 			errs = append(errs, fmt.Sprintf("%s: HTTP 200, но вернулся HTML вместо списка", u))
 			continue
 		}
-		parsed := parseUsers(string(r.Body))
+		parsed, rawLines := parseUsers(string(r.Body))
 		if len(parsed) == 0 {
 			errs = append(errs, fmt.Sprintf("%s: пустой список", u))
 			continue
 		}
-		return parsed, u, nil
+		return usersResult{
+			Users:     parsed,
+			UsedURL:   u,
+			RawLines:  rawLines,
+			RawBytes:  len(r.Body),
+			Truncated: r.Truncated,
+		}, nil
 	}
-	return nil, "", fmt.Errorf("рабочий URL не найден (%s)", strings.Join(errs, "; "))
+	return usersResult{}, fmt.Errorf("рабочий URL не найден (%s)", strings.Join(errs, "; "))
 }
 
 // ---------- Логин ----------
@@ -1288,11 +1314,18 @@ func main() {
 	// Режим только диагностики
 	if *probeFlag {
 		printDiscovery(d)
-		if users, used, err := fetchUsers(d); err == nil {
-			fmt.Fprintf(os.Stderr, "\n  %sСписок пользователей доступен:%s %d шт. (%s)\n", clGreen, clReset, len(users), used)
-			for i, u := range users {
+		if ur, err := fetchUsers(d); err == nil {
+			stats := fmt.Sprintf("%s; строк в ответе: %d, байт: %d", ur.UsedURL, ur.RawLines, ur.RawBytes)
+			if ur.RawLines > len(ur.Users) {
+				stats += fmt.Sprintf(", дублей/пустых отброшено: %d", ur.RawLines-len(ur.Users))
+			}
+			if ur.Truncated {
+				stats += ", ОТВЕТ УСЕЧЁН НА 4 МБ"
+			}
+			fmt.Fprintf(os.Stderr, "\n  %sСписок пользователей доступен:%s %d шт. (%s)\n", clGreen, clReset, len(ur.Users), stats)
+			for i, u := range ur.Users {
 				if i >= 10 {
-					fmt.Fprintf(os.Stderr, "    ... ещё %d\n", len(users)-10)
+					fmt.Fprintf(os.Stderr, "    ... ещё %d\n", len(ur.Users)-10)
 					break
 				}
 				fmt.Fprintf(os.Stderr, "    %s\n", u)
@@ -1311,19 +1344,26 @@ func main() {
 	// Режим только получения списка пользователей
 	usersOnly := *getUsersFlag && *userFlag == "" && *usersFileFlag == "" && !passwordFlagSet && *passwordsFileFlag == ""
 	if usersOnly {
-		users, used, err := fetchUsers(d)
+		ur, err := fetchUsers(d)
 		if err != nil {
 			log.Fatalf("Не удалось получить список пользователей: %v", err)
 		}
-		if len(users) == 0 {
+		if len(ur.Users) == 0 {
 			log.Fatal("Не удалось получить список пользователей!")
 		}
-		log.Printf("Найдено пользователей: %d (%s)", len(users), used)
-		for _, user := range users {
+		log.Printf("Найдено пользователей: %d (URL: %s; строк в ответе: %d; байт: %d)",
+			len(ur.Users), ur.UsedURL, ur.RawLines, ur.RawBytes)
+		if ur.RawLines > len(ur.Users) {
+			log.Printf("Дублей/пустых строк отброшено: %d", ur.RawLines-len(ur.Users))
+		}
+		if ur.Truncated {
+			log.Printf("Предупреждение: ответ сервера превысил 4 МБ и был усечён — список может быть неполным")
+		}
+		for _, user := range ur.Users {
 			fmt.Println(user)
 		}
 		if *outputFlag != "" {
-			if err := os.WriteFile(*outputFlag, []byte(strings.Join(users, "\n")+"\n"), 0644); err != nil {
+			if err := os.WriteFile(*outputFlag, []byte(strings.Join(ur.Users, "\n")+"\n"), 0644); err != nil {
 				log.Printf("Ошибка сохранения: %v", err)
 			} else {
 				log.Printf("Список сохранён в %s", *outputFlag)
@@ -1353,11 +1393,17 @@ func main() {
 		}
 	}
 	if *getUsersFlag {
-		fetched, _, err := fetchUsers(d)
+		fetched, err := fetchUsers(d)
 		if err != nil {
 			log.Printf("Ошибка получения пользователей с сервера: %v", err)
 		} else {
-			users = append(users, fetched...)
+			users = append(users, fetched.Users...)
+			if *verboseFlag {
+				log.Printf("С сервера получено пользователей: %d (строк в ответе: %d)", len(fetched.Users), fetched.RawLines)
+			}
+			if fetched.Truncated {
+				log.Printf("Предупреждение: ответ сервера со списком пользователей превысил 4 МБ и был усечён")
+			}
 		}
 	}
 	users = uniqueStringsSorted(users)
