@@ -244,26 +244,47 @@ def version_tuple(version: str):
         return (99, 0, 0)
 
 
+def cred_format(version: str) -> str:
+    """
+    Формат cred по версии платформы:
+      < 8.3.14      — 'legacy': cred=base64("user:password") в query;
+      8.3.14–8.3.21 — 'bs':     cred=base64("user\\x08password") в query (проверено на 8.3.17.1549);
+      >= 8.3.22     — 'token':  AES-токен в JSON-теле {"cred": ...} (проверено на 8.3.27.2130).
+    Точный формат лучше проверять по JS цели: scripts/mod_main_loader.js?sysver=<ver>.
+    """
+    v = version_tuple(version)
+    if v >= (8, 3, 22):
+        return "token"
+    if v >= (8, 3, 14):
+        return "bs"
+    return "legacy"
+
+
 def is_legacy_protocol(version: str) -> bool:
-    """
-    До 8.3.13 веб-клиент шлёт cred=base64("user:password") в query-строке;
-    начиная с 8.3.13 — AES-токен в JSON-теле {"cred": ...}.
-    """
-    return version_tuple(version) < (8, 3, 13)
+    """Совместимость: cred в query-строке (legacy или bs)."""
+    return cred_format(version) != "token"
+
+
+import uuid as _uuid
+CLIENT_ID = str(_uuid.uuid4())
 
 
 def authenticate(url: str, version: str, credentials, username: str = "", password: str = "") -> bool:
     """
     Пытается аутентифицироваться на сервере. Перебирает кандидатов URL входа
-    (с локалью и без) и запоминает рабочий. Для старых версий использует
-    legacy-формат cred=base64("user:password") в query.
+    (с локалью и без) и запоминает рабочий.
+      legacy: cred=base64("user:password") в query, пустое тело;
+      bs:     cred=base64("user\\x08password") в query, пустое тело;
+      token:  AES-токен в JSON-теле {"cred": ...}.
+    Во все запросы добавляется clnId (как в веб-клиенте; на 8.3.17 обязателен).
     """
     global LOGIN_URL
-    legacy = is_legacy_protocol(version)
+    fmt = cred_format(version)
     cands = ([LOGIN_URL] if LOGIN_URL else []) + [u for u in LOGIN_CANDIDATES if u != LOGIN_URL]
-    query = f"version={version}" + (f"&vl={LOCALE}" if LOCALE else "")
-    if legacy:
-        cred = base64.b64encode(f"{username}:{password}".encode()).decode()
+    query = f"version={version}" + (f"&vl={LOCALE}" if LOCALE else "") + f"&clnId={CLIENT_ID}"
+    if fmt in ("legacy", "bs"):
+        sep = ":" if fmt == "legacy" else "\x08"
+        cred = base64.b64encode(f"{username}{sep}{password}".encode()).decode()
         query += f"&cred={cred}"
         body = None
     else:

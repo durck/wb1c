@@ -127,6 +127,14 @@ const maxResponseBody = 4 << 20
 // doRequest выполняет запрос с ретраями на сетевых ошибках и 429/5xx.
 // Возвращает последний результат; текст ошибки — в поле Err.
 func doRequest(method, rawurl string, body []byte, contentType string, headers map[string]string) httpResult {
+	return doRequestLimit(method, rawurl, body, contentType, headers, maxResponseBody)
+}
+
+// doRequestLimit — как doRequest, но с заданным лимитом тела ответа (для больших JS-файлов).
+func doRequestLimit(method, rawurl string, body []byte, contentType string, headers map[string]string, maxBody int) httpResult {
+	if maxBody <= 0 {
+		maxBody = maxResponseBody
+	}
 	attempts := httpCfg.retries + 1
 	if attempts < 1 {
 		attempts = 1
@@ -161,15 +169,15 @@ func doRequest(method, rawurl string, body []byte, contentType string, headers m
 			last = httpResult{Err: err.Error()}
 			continue
 		}
-		data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, int64(maxBody)+1))
 		resp.Body.Close()
 		if rerr != nil {
 			last = httpResult{Status: resp.StatusCode, Header: resp.Header, Err: rerr.Error()}
 			continue
 		}
-		truncated := len(data) > maxResponseBody
+		truncated := len(data) > maxBody
 		if truncated {
-			data = data[:maxResponseBody]
+			data = data[:maxBody]
 		}
 		last = httpResult{
 			Status:    resp.StatusCode,
@@ -706,6 +714,7 @@ type loginProtocol int
 const (
 	protoAuto loginProtocol = iota
 	protoLegacy
+	protoBS
 	protoToken
 )
 
@@ -713,6 +722,8 @@ func (p loginProtocol) String() string {
 	switch p {
 	case protoLegacy:
 		return "legacy"
+	case protoBS:
+		return "bs"
 	case protoToken:
 		return "token"
 	default:
@@ -724,17 +735,21 @@ func parseProtocol(s string) (loginProtocol, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "", "auto":
 		return protoAuto, nil
-	case "legacy", "plain", "base64":
+	case "legacy", "plain", "base64", "colon":
 		return protoLegacy, nil
+	case "bs", "legacy-bs", "legacy_bs", "08", "backspace":
+		return protoBS, nil
 	case "token", "aes", "json":
 		return protoToken, nil
 	default:
-		return protoAuto, fmt.Errorf("неизвестный протокол %q (допустимо: auto, legacy, token)", s)
+		return protoAuto, fmt.Errorf("неизвестный протокол %q (допустимо: auto, legacy, bs, token)", s)
 	}
 }
 
-// preferredProtocol — эвристика по версии платформы, если калибровка не смогла выбрать.
-// 1С до 8.3.13 шлёт cred=base64("user:password") в query; 8.3.13+ — AES-токен в JSON-теле.
+// preferredProtocol — эвристика по версии платформы, если JS цели не удалось разобрать.
+// ~8.2–8.3.13: cred=base64("user:password") в query;
+// 8.3.14–8.3.21: cred=base64("user\x08password") в query (0x08 — разделитель, версия 8.3.17 проверена);
+// 8.3.22+: AES-токен в JSON-теле {"cred": ...} (версия 8.3.27 проверена).
 func preferredProtocol(version string) loginProtocol {
 	parts := strings.Split(version, ".")
 	if len(parts) >= 3 {
@@ -742,8 +757,14 @@ func preferredProtocol(version string) loginProtocol {
 		min, e2 := strconv.Atoi(parts[1])
 		pat, e3 := strconv.Atoi(parts[2])
 		if e1 == nil && e2 == nil && e3 == nil {
-			if maj > 8 || (maj == 8 && min > 3) || (maj == 8 && min == 3 && pat >= 13) {
+			if maj > 8 || (maj == 8 && min > 3) {
 				return protoToken
+			}
+			if maj == 8 && min == 3 && pat >= 22 {
+				return protoToken
+			}
+			if maj == 8 && min == 3 && pat >= 14 {
+				return protoBS
 			}
 			return protoLegacy
 		}
@@ -751,17 +772,39 @@ func preferredProtocol(version string) loginProtocol {
 	return protoToken
 }
 
+// clientID — значение параметра clnId, который веб-клиент 1С всегда добавляет к
+// запросу входа (на 8.3.17 без clnId сервер отвечает 400 Bad request даже на верный пароль).
+var clientID = newUUID()
+
+func newUUID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "00000000-0000-4000-8000-000000000000"
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		binary.BigEndian.Uint32(b[0:4]), binary.BigEndian.Uint16(b[4:6]),
+		binary.BigEndian.Uint16(b[6:8]), binary.BigEndian.Uint16(b[8:10]), b[10:16])
+}
+
 // loginAttempt формирует запрос входа выбранным протоколом.
-// legacy: 1С ~8.2–8.3.12 — cred=base64(user:password) в query, пустое тело.
-// token:  1С 8.3.13+ — AES-токен в JSON {"cred": ...}.
+// legacy: cred=base64(user:password) в query, пустое тело;
+// bs:     cred=base64(user+0x08+password) в query, пустое тело (8.3.14–8.3.21);
+// token:  AES-токен в JSON {"cred": ...} (8.3.22+).
+// Во все запросы добавляется clnId (как делает веб-клиент).
 func loginAttempt(proto loginProtocol, loginURL, version, locale, username, password string) httpResult {
-	if proto == protoLegacy {
+	if proto == protoLegacy || proto == protoBS {
 		u := loginURL + "?version=" + url.QueryEscape(version)
 		if locale != "" {
 			u += "&vl=" + url.QueryEscape(locale)
 		}
-		cred := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
-		u += "&cred=" + url.QueryEscape(cred)
+		sep := ":"
+		if proto == protoBS {
+			sep = "\x08"
+		}
+		cred := base64.StdEncoding.EncodeToString([]byte(username + sep + password))
+		u += "&cred=" + url.QueryEscape(cred) + "&clnId=" + clientID
 		return doRequest("POST", u, []byte{}, "application/json; charset=utf-8", map[string]string{"Accept": "application/json"})
 	}
 	token, err := generateAuthToken(password, username)
@@ -772,6 +815,7 @@ func loginAttempt(proto loginProtocol, loginURL, version, locale, username, pass
 	if locale != "" {
 		u += "&vl=" + url.QueryEscape(locale)
 	}
+	u += "&clnId=" + clientID
 	payload, _ := json.Marshal(map[string]string{"cred": token})
 	return doRequest("POST", u, payload, "application/json", map[string]string{"Accept": "application/json"})
 }
@@ -861,7 +905,9 @@ type calibration struct {
 	Warning     string
 }
 
-func calibrate(d *discovery, version, locale string, forced loginProtocol) (calibration, error) {
+// calibrate выбирает рабочий URL входа и протокол cred. detected — протокол,
+// определённый по JS цели (если удалось); forced — -proto.
+func calibrate(d *discovery, version, locale string, forced, detected loginProtocol) (calibration, error) {
 	var cal calibration
 	rnd := make([]byte, 12)
 	if _, err := rand.Read(rnd); err != nil {
@@ -870,9 +916,18 @@ func calibrate(d *discovery, version, locale string, forced loginProtocol) (cali
 	fakeUser := "wb1c_probe_" + hex.EncodeToString(rnd[:4])
 	fakePass := "wb1c_probe_" + hex.EncodeToString(rnd[4:8])
 
-	protos := []loginProtocol{protoLegacy, protoToken}
+	allProtos := []loginProtocol{protoLegacy, protoBS, protoToken}
+	protos := allProtos
 	if forced != protoAuto {
 		protos = []loginProtocol{forced}
+	} else if detected != protoAuto {
+		// определённый по JS протокол — первым, остальные как запасные
+		protos = []loginProtocol{detected}
+		for _, p := range allProtos {
+			if p != detected {
+				protos = append(protos, p)
+			}
+		}
 	}
 
 	type candResult struct {
@@ -904,6 +959,9 @@ func calibrate(d *discovery, version, locale string, forced loginProtocol) (cali
 		chosen := valid[0]
 		if len(valid) > 1 {
 			pref := preferredProtocol(version)
+			if detected != protoAuto {
+				pref = detected
+			}
 			for _, v := range valid {
 				if v.proto == pref {
 					chosen = v
@@ -987,8 +1045,126 @@ func logout(loginURL string, r httpResult) {
 		if sc := r.Header.Values("Set-Cookie"); len(sc) > 0 {
 			headers["Cookie"] = strings.Split(sc[0], ";")[0]
 		}
+		// 1С 8.3.14+ возвращает идентификатор сессии в заголовке vrs-session, а не в cookie
+		if sid := r.Header.Get("vrs-session"); sid != "" {
+			headers["vrs-session"] = sid
+		}
 	}
 	doRequest("POST", lo, []byte(`{"root":{}}`), "application/json", headers)
+}
+
+// ---------- Определение формата cred по JS веб-клиента ----------
+
+// detectProtoFromJS определяет формат cred по исходнику JS веб-клиента:
+// "\b" (0x08) в сборщике cred — bs, ":" — legacy, JSON {"cred": ...} — token.
+func detectProtoFromJS(body []byte) loginProtocol {
+	key := []byte("e1cib/login")
+	sawLogin := false
+	for off := 0; ; {
+		rel := bytes.Index(body[off:], key)
+		if rel < 0 {
+			break
+		}
+		idx := off + rel
+		off = idx + len(key)
+		sawLogin = true
+		lo := idx - 200
+		if lo < 0 {
+			lo = 0
+		}
+		hi := idx + 4000
+		if hi > len(body) {
+			hi = len(body)
+		}
+		w := body[lo:hi]
+		// разделитель 0x08 в исходнике JS пишется как "\b" (иногда "\x08")
+		if bytes.Contains(w, []byte(`"\b"`)) || bytes.Contains(w, []byte(`"\x08"`)) {
+			return protoBS
+		}
+		if bytes.Contains(w, []byte(`+":"+`)) || bytes.Contains(w, []byte(`" : "+`)) {
+			return protoLegacy
+		}
+	}
+	if sawLogin && (bytes.Contains(body, []byte(`"cred"`)) || bytes.Contains(body, []byte(`cred:`))) {
+		if bytes.Contains(body, []byte("JSON.stringify")) {
+			return protoToken
+		}
+	}
+	return protoAuto
+}
+
+var reScriptSrc = regexp.MustCompile(`(?i)(?:src|href)\s*=\s*["']([^"']+\.js(?:\?[^"']*)?)["']`)
+
+// detectLoginProto пытается скачать JS веб-клиента цели и определить формат cred.
+// Возвращает protoAuto, если JS недоступен или формат не распознан.
+func detectLoginProto(d *discovery, version string) loginProtocol {
+	var jsURLs []string
+	seen := map[string]bool{}
+	addRef := func(base, ref string) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || strings.HasPrefix(strings.ToLower(ref), "data:") {
+			return
+		}
+		bu, err := url.Parse(base)
+		if err != nil {
+			return
+		}
+		ru, err := url.Parse(ref)
+		if err != nil {
+			return
+		}
+		abs := bu.ResolveReference(ru).String()
+		abs = strings.Split(abs, "#")[0]
+		if seen[abs] {
+			return
+		}
+		seen[abs] = true
+		jsURLs = append(jsURLs, abs)
+	}
+	// 1) скрипты со страниц, которые уже скачаны при discovery
+	for _, pr := range d.Probes {
+		if pr.Status != 200 || pr.Body == "" {
+			continue
+		}
+		for _, m := range reScriptSrc.FindAllStringSubmatch(pr.Body, -1) {
+			if len(m) > 1 {
+				addRef(pr.URL, m[1])
+			}
+		}
+	}
+	// 2) известный путь loader'а
+	loader := "scripts/mod_main_loader.js?sysver=" + url.QueryEscape(version)
+	bases := []string{d.GivenURL}
+	if d.RootURL != "" && d.RootURL != d.GivenURL {
+		bases = append(bases, d.RootURL)
+	}
+	for _, b := range bases {
+		if isLocaleSegment(lastSegment(b)) {
+			addRef(b+"/", loader)
+		} else {
+			for _, l := range d.candidateLocales() {
+				addRef(b+"/"+l+"/", loader)
+			}
+			addRef(b+"/", loader)
+		}
+	}
+	const maxJS = 24 << 20
+	fetched := 0
+	for _, u := range jsURLs {
+		if fetched >= 6 {
+			break
+		}
+		r := doRequestLimit("GET", u, nil, "", nil, maxJS)
+		if r.Err != "" || r.Status != 200 || len(r.Body) < 500 {
+			continue
+		}
+		fetched++
+		if p := detectProtoFromJS(r.Body); p != protoAuto {
+			d.addNote("формат cred определён по JS цели (%s): %s", u, p)
+			return p
+		}
+	}
+	return protoAuto
 }
 
 // ---------- UTF-16 / файлы ----------
@@ -1371,7 +1547,7 @@ func main() {
 	outputFlag := flag.String("o", "", "Файл для сохранения результатов")
 	versionFlag := flag.String("V", "", "Версия 1С вручную (напр. 8.3.24.1691), если не определяется автоматически")
 	localeFlag := flag.String("locale", "", "Язык публикации (ru_RU, en_US ...); определяется автоматически")
-	protoFlag := flag.String("proto", "auto", "Протокол входа: auto, legacy (cred=base64 в query, ~8.2–8.3.12), token (AES-токен в JSON, 8.3.13+)")
+	protoFlag := flag.String("proto", "auto", "Протокол входа: auto, legacy (cred=base64(user:pass) в query), bs (cred=base64(user\\bpass) в query), token (AES-токен в JSON)")
 	probeFlag := flag.Bool("probe", false, "Только диагностика: показать версию, локаль, ответы сервера и URL; не перебирать")
 	proxyFlag := flag.String("proxy", "", "Прокси: http://host:port, https://... или socks5://host:port")
 	timeoutFlag := flag.Int("timeout", 30, "Таймаут HTTP-запроса, секунд")
@@ -1596,7 +1772,14 @@ func main() {
 	if perr != nil {
 		log.Fatalf("%v", perr)
 	}
-	cal, err := calibrate(d, version, d.Locale, forcedProto)
+	detectedProto := protoAuto
+	if forcedProto == protoAuto {
+		detectedProto = detectLoginProto(d, version)
+		if detectedProto != protoAuto {
+			log.Printf("Формат cred по JS цели: %s", detectedProto)
+		}
+	}
+	cal, err := calibrate(d, version, d.Locale, forcedProto, detectedProto)
 	if err != nil {
 		log.Fatalf("Не удалось определить URL входа: %v\nЗапустите с -probe для диагностики.", err)
 	}

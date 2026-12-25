@@ -39,7 +39,7 @@ go build -o wb1c.exe 1c_bruter.go
 | `-o FILE` | ✓ | ✓ | Save results to file (written immediately as hits are found) |
 | `-V VER` | `--version` | ✓ | Manual 1C version (e.g. `8.3.24.1691`) when auto-detection fails |
 | `-locale LOC` | `--locale` | ✓ | Publication language (`ru_RU`, `en_US`, ...); auto-detected |
-| `-proto P` | — | ✓ | Login protocol: `auto` (default), `legacy` (cred=base64 in query, ~8.2–8.3.12), `token` (AES token in JSON, 8.3.13+) |
+| `-proto P` | — | ✓ | Login protocol: `auto` (default), `legacy` (cred=base64 in query, ~8.2–8.3.13), `bs` (cred=base64(user\bpass) in query, 8.3.14–8.3.21), `token` (AES token in JSON, 8.3.22+) |
 | `-probe` | — | ✓ | Diagnostics only: show version, locale, server responses, endpoints |
 | `-proxy URL` | — | ✓ | Proxy: `http://host:port` or `socks5://host:port` |
 | `-timeout N` | — | ✓ | HTTP request timeout in seconds (default: 30) |
@@ -112,23 +112,24 @@ version and the candidate login/users URLs. If the version is genuinely not
 exposed anywhere, set it manually: `wb1c -V 8.3.25.1367 ...` (and optionally
 `-locale ru_RU`).
 
-## Login protocols: `legacy` vs `token`
+## Login protocols: `legacy` vs `bs` vs `token`
 
-1C changed the `cred` format in the web login between 8.3.12 and 8.3.13:
+The `cred` format changed several times across 1C releases:
 
 | Protocol | Versions | Request |
 |----------|----------|---------|
-| `legacy` | ~8.2–8.3.12 (e.g. 8.3.10.2299) | `POST <login>?version=X&cred=<base64("user:password")>&vl=<locale>` with an empty body |
-| `token` | 8.3.13+ (e.g. 8.3.27.2130) | `POST <login>?version=X` with JSON body `{"cred": "<AES token>"}` |
+| `legacy` | ~8.2–8.3.13 (e.g. 8.3.10.2299) | `POST <login>?version=X&cred=<base64("user:password")>&vl=<locale>&clnId=<uuid>` with an empty body |
+| `bs` | 8.3.14–8.3.21 (verified on 8.3.17.1549) | `POST <login>?version=X&cred=<base64("user\x08password")>&vl=<locale>&clnId=<uuid>` with an empty body (0x08 = backspace separator) |
+| `token` | 8.3.22+ (verified on 8.3.27.2130) | `POST <login>?version=X&vl=<locale>&clnId=<uuid>` with JSON body `{"cred": "<AES token>"}` |
 
-Before the run the tool calibrates both protocols with a random credential on
-the login URL candidate and keeps the one the server actually answers as an
-auth endpoint (HTTP 402/401/403/200 instead of HTTP 400 "Bad request"). If both
-look valid, the version is used as a tie-breaker (older than 8.3.13 → `legacy`).
-Force it with `-proto legacy` or `-proto token`; the chosen protocol is shown
-in the run header as `[...]`. With `-v` each failed attempt now also shows the
-HTTP status and the server's `descr` text (e.g. `HTTP 402, Неверно указан
-пользователь или пароль`), which makes "0 успешных" easy to diagnose.
+Two pitfalls that make valid credentials look wrong:
+
+- **Separator**: 8.3.14–8.3.21 join username and password with `\x08`, not `:`. Sending `user:pass` to a 8.3.17 server yields HTTP 402 *Неправильное имя пользователя или пароль* even for the right password.
+- **`clnId`**: the web client always appends a random UUID `clnId=...` to the login URL. On 8.3.17 the server answers HTTP 400 `Bad request` if `clnId` is absent (even with the correct cred), so the tool always sends it.
+
+With `-proto auto` the tool first fetches the target's own web-client JS (`scripts/mod_main_loader.js?sysver=<ver>`, pulled from the pages already probed) and detects the cred builder from its source: `"\b"` → `bs`, `":"` → `legacy`, `JSON.stringify({cred:...})` → `token`. If the JS cannot be fetched it falls back to the version ranges above. Before the run the tool calibrates the candidate login URLs with a random credential and keeps the protocol/URL the server answers as an auth endpoint (HTTP 402/401/403/200 instead of HTTP 400 "Bad request"); the chosen protocol is shown in the run header as `[legacy]`, `[bs]` or `[token]` and can be forced with `-proto`. With `-v` each failed attempt also shows the HTTP status and the server's `descr` text.
+
+On a successful login 1C 8.3.14+ returns the session id in the `vrs-session` response header (not a cookie); the tool passes it to `POST .../e1cib/logout` to release the license.
 
 ## Usage Examples
 
