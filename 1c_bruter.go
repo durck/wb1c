@@ -1056,9 +1056,13 @@ func logout(loginURL string, r httpResult) {
 // ---------- Определение формата cred по JS веб-клиента ----------
 
 // detectProtoFromJS определяет формат cred по исходнику JS веб-клиента:
-// "\b" (0x08) в сборщике cred — bs, ":" — legacy, JSON {"cred": ...} — token.
+// если рядом с "e1cib/login" есть &cred= — cred в query ("\b" → bs, иначе legacy);
+// если &cred= нет, а есть JSON.stringify({cred: ...}) — токен в теле (token).
 func detectProtoFromJS(body []byte) loginProtocol {
 	key := []byte("e1cib/login")
+	bs1 := []byte{34, 92, 98, 34}          // "\b"
+	bs2 := []byte{34, 92, 92, 98, 34}      // "\\b"
+	bs3 := []byte{34, 92, 120, 48, 56, 34} // "\x08"
 	sawLogin := false
 	for off := 0; ; {
 		rel := bytes.Index(body[off:], key)
@@ -1068,27 +1072,25 @@ func detectProtoFromJS(body []byte) loginProtocol {
 		idx := off + rel
 		off = idx + len(key)
 		sawLogin = true
-		lo := idx - 200
+		lo := idx - 1500
 		if lo < 0 {
 			lo = 0
 		}
-		hi := idx + 4000
+		hi := idx + 3000
 		if hi > len(body) {
 			hi = len(body)
 		}
 		w := body[lo:hi]
-		// разделитель 0x08 в исходнике JS пишется как "\b" (иногда "\x08")
-		if bytes.Contains(w, []byte(`"\b"`)) || bytes.Contains(w, []byte(`"\x08"`)) {
-			return protoBS
-		}
-		if bytes.Contains(w, []byte(`+":"+`)) || bytes.Contains(w, []byte(`" : "+`)) {
+		if bytes.Contains(w, []byte("&cred=")) {
+			if bytes.Contains(w, bs1) || bytes.Contains(w, bs2) || bytes.Contains(w, bs3) {
+				return protoBS
+			}
 			return protoLegacy
 		}
 	}
-	if sawLogin && (bytes.Contains(body, []byte(`"cred"`)) || bytes.Contains(body, []byte(`cred:`))) {
-		if bytes.Contains(body, []byte("JSON.stringify")) {
-			return protoToken
-		}
+	if sawLogin && (bytes.Contains(body, []byte("JSON.stringify({cred")) ||
+		(bytes.Contains(body, []byte("JSON.stringify")) && bytes.Contains(body, []byte("{cred:")))) {
+		return protoToken
 	}
 	return protoAuto
 }
